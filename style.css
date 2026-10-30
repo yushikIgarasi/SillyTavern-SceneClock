@@ -41,9 +41,75 @@
     font-family: inherit;
 }
 
-.scene-clock .sc-disabled {
-    opacity: 0.45;
+.scene-clock .sc-clock {
+    margin: 10px 0;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: var(--black30a, rgba(0, 0, 0, 0.3));
+    text-align: center;
+}
+
+.scene-clock .sc-clock-time {
+    font-size: 1.8em;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.scene-clock .sc-clock-pause,
+.scene-clock .sc-hud-check {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+
+.scene-clock .sc-seg {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.scene-clock .sc-seg .menu_button {
+    flex: 1 1 auto;
+    margin: 0;
+    text-align: center;
+    opacity: 0.6;
+}
+
+.scene-clock .sc-seg .menu_button.sc-active {
+    opacity: 1;
+    font-weight: 600;
+    outline: 1px solid var(--SmartThemeQuoteColor, currentColor);
+}
+
+.sc-hud {
+    position: fixed;
+    top: calc(var(--topBarBlockSize, 40px) + 8px);
+    right: 12px;
+    z-index: 30;
+    max-width: 240px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.7));
+    color: var(--SmartThemeBodyColor, inherit);
+    text-align: center;
     pointer-events: none;
+}
+
+.sc-hud .sc-hud-check {
+    margin-top: 4px;
+    text-align: left;
+}
+
+.sc-hud .sc-hud-check:empty {
+    display: none;
+}
+
+#sc_trigger {
+    cursor: pointer;
+    opacity: 0.7;
+}
+
+#sc_trigger:hover {
+    opacity: 1;
 }
 
 .scene-clock .sc-advanced {
