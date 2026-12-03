@@ -29,14 +29,28 @@ const DEFAULTS = Object.freeze({
     history: 6,          // how many recent messages are listed with their times
     showDate: true,      // weekday and date
     showPartOfDay: true, // morning / afternoon / evening / night
+    showPause: true,     // how much story time passed since the previous message
     quotes: true,        // short quotes in the message list
     showHud: false,      // floating clock over the chat
     role: 'system',      // system | user | assistant
-    depth: 2,            // 0 = after the last message, 1 = before it, ...
+    depth: 0,            // 0 = after the last message, 1 = before it, ...
     timezone: '',        // '' = this computer's time zone (used in real-time mode only)
     recentLocations: [],
 });
 
+const LOGIC_RULES = [
+    'Treat this clock as the true time of the story. The timestamps show when each message was really written.',
+    'Judge events by the clock. Compare how long an activity takes with how much time has actually passed:',
+    '- Too little time for it to be over: it is still going on. Someone cannot finish breakfast in two minutes, so do not ask how it was or treat it as done.',
+    '- Much more time than it takes: it is long over and the day has moved on. Breakfast mentioned at 09:00 is not current at 19:00.',
+    'Match behaviour to the time of day and to how much time has passed since the previous message, but only through the world: light, tiredness, hunger, food gone cold, what changed in the meantime. If the user says what they are doing now, believe it instead of questioning it.',
+    'If little time has passed, the user has not had time to finish what they are doing (a trip, an errand, a meal). Do not ask how it went, and do not repeat a question about it, until enough time has really passed.',
+    'Never contradict the clock, even if earlier messages in this chat ignored it.',
+];
+const QUIET_RULE = 'RULE about time_passed_since_previous_message and message times: use them silently, only to decide what changed in the world (light, tiredness, hunger, cold food, what is finished). NEVER write about the gap itself: no remarks on how long the user took, on delay, pause, silence, waiting, absence or being away, in any words and in any tone, even as a joke, a sarcastic jab or a complaint, even if the character is impatient or teasing. Talk about it only if the user speaks of it first. You may say the time of day when it comes up naturally.';
+const PRIVATE_RULE = 'This block is private. Let it shape the reply, but never copy any of it into the reply.';
+const CHECK_RULE = 'Begin your reply with one line: <time_check>time now; what is still going on; what is already over</time_check>. It is removed automatically and the reader never sees it. Then write the reply, which must fit that check. Never mention the check or any delay in the user\'s replies.';
+const HEAD_REMINDER = 'Every reply in this chat begins with a short <time_check>…</time_check> line, described in the scene_clock block near the end of this prompt.';
 
 const ctx = () => SillyTavern.getContext();
 
@@ -92,8 +106,6 @@ function getSettings() {
     for (const [key, value] of Object.entries(DEFAULTS)) {
         if (!(key in settings)) settings[key] = Array.isArray(value) ? [...value] : value;
     }
-    settings.role = 'system';
-    settings.depth = Number(settings.depth) === 3 ? 3 : 2;
     return settings;
 }
 
@@ -266,35 +278,43 @@ function lastPause(entries) {
     return i > 0 ? entries[i].stamp - entries[i - 1].stamp : null;
 }
 
-// Silent physical-world context; no visible or hidden time check is requested.
-function exactElapsed(ms) {
-    if (!Number.isFinite(ms) || ms < 0) return 'unknown';
-    let seconds = Math.floor(ms / 1000);
-    const parts = [];
-    for (const [unit, size] of [['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1]]) {
-        const n = Math.floor(seconds / size);
-        seconds %= size;
-        if (n) parts.push(`${n} ${unit}${n === 1 ? '' : 's'}`);
-    }
-    return parts.join(' ') || '0 seconds';
-}
+// A continued reply already has its check, and an impersonated message is the user's own text.
+const asksForCheck = (type) => getSettings().logic === 'check' && type !== 'continue' && type !== 'impersonate';
 
 function buildPromptText(type = 'normal') {
     try {
-        const nowMs = worldNow(getChatState());
+        const settings = getSettings();
+        const state = getChatState();
+        const nowMs = worldNow(state);
+        const { weekday, date, time } = describe(nowMs);
         const entries = collectMessages(type);
-        // For a normal user turn, measure from the preceding character turn
-        // to the first new user message. For continuation use the latest turn.
+        const lines = ['<scene_clock>'];
+
+        lines.push(`now: ${settings.showDate ? `${weekday}, ${date}, ` : ''}${time}`);
+        if (settings.showPartOfDay) lines.push(`part_of_day: ${partOfDay(nowMs)}`);
+        const location = (state.location || '').trim();
+        if (location) lines.push(`location: ${location}`);
+
         const pause = lastPause(entries);
-        const previous = entries.at(-1);
-        const elapsed = pause ?? (previous ? nowMs - previous.stamp : NaN);
-        return [
-            '<world_state>',
-            `Elapsed time since last turn: ${exactElapsed(elapsed)}`,
-            `Current scene timestamp: ${new Date(nowMs).toISOString().slice(0, 19).replace('T', ' ')}`,
-            'DIRECTIVE: Update physical objects, environment, and internal character status silently based on elapsed time. STRICTLY FORBIDDEN to mention elapsed time, wait duration, typing delays, or clock numbers in dialogue or narration.',
-            '</world_state>',
-        ].join('\n');
+        if (settings.showPause && pause !== null && pause >= 0) lines.push(`time_passed_since_previous_message: ${formatElapsed(pause, PROMPT_UNITS)} (silent background info: it changes the world, it is never a topic)`);
+
+        const recent = settings.history > 0 ? entries.slice(-settings.history) : [];
+        if (recent.length) {
+            lines.push('recent_messages:');
+            for (const { message, stamp } of recent) {
+                const who = message.is_user ? 'user' : 'character';
+                const quote = settings.quotes ? excerpt(message.mes) : '';
+                lines.push(`- ${shortStamp(stamp, nowMs)} ${who}${quote ? `: "${quote}"` : ''}`);
+            }
+        }
+
+        lines.push('');
+        if (settings.logic !== 'off') lines.push(...LOGIC_RULES);
+        lines.push(QUIET_RULE);
+        lines.push(PRIVATE_RULE);
+        if (asksForCheck(type)) lines.push(CHECK_RULE);
+        lines.push('</scene_clock>');
+        return lines.join('\n');
     } catch (e) {
         console.warn('[Scene Clock] could not build the block', e);
         return '';
@@ -319,7 +339,7 @@ async function loadSetExtensionPrompt() {
 function setPrompts(text, head) {
     const settings = getSettings();
     const setExtensionPrompt = ctx().setExtensionPrompt || scriptModule?.setExtensionPrompt;
-    const role = ROLES.system;
+    const role = ROLES[settings.role] ?? ROLES.system;
     setExtensionPrompt?.(PROMPT_KEY, text, IN_CHAT, settings.depth, false, role);
     setExtensionPrompt?.(HEAD_KEY, head, IN_PROMPT, 0, false, role);
 }
@@ -332,7 +352,7 @@ function updatePrompt() {
             setPrompts('', '');
             return;
         }
-        setPrompts(buildPromptText(generationType), '');
+        setPrompts(buildPromptText(generationType), asksForCheck(generationType) ? HEAD_REMINDER : '');
     } catch (e) {
         console.error('[Scene Clock] could not update the prompt', e);
     }
@@ -357,17 +377,15 @@ function onMessageSent(messageId) {
 
 const CHECK_PATTERN = /<time_check>([\s\S]*?)<\/time_check>/gi;
 const UNCLOSED_CHECK_PATTERN = /<time_check>[^\n]*\n*/gi;
-const BLOCK_PATTERN = /<(scene_clock|world_state)>[\s\S]*?(<\/\1>|$)/gi;
-const STRAY_TAG_PATTERN = /<\/?(scene_clock|world_state|time_check)>/gi;
+const BLOCK_PATTERN = /<scene_clock>[\s\S]*?(<\/scene_clock>|$)/gi;
+const STRAY_TAG_PATTERN = /<\/?(scene_clock|time_check)>/gi;
 
 // Lines of the block (this version and older ones) that were copied without its tags.
 const STRAY_LINE_PATTERNS = [
-    /^Elapsed time since last turn: .*$/i,
-    /^Current scene timestamp: .*$/i,
-    /^DIRECTIVE: Update physical objects, environment, and internal character status silently.*$/i,
     /^now: .*\d{2}:\d{2}\s*$/,
     /^part_of_day: (night|morning|afternoon|evening)\s*$/,
     /^pause_before_latest_user_message: .*$/,
+    /^time_passed_since_previous_message: .*$/,
     /^recent_messages:\s*$/,
     /^- [A-Z][a-z]{2} \d{1,2},(?: \d{4},)? \d{2}:\d{2} (user|character)(: ".*")?\s*$/,
     /^date: .*\d{4}\s*$/,
@@ -526,6 +544,25 @@ function bodyHtml() {
     </div>
 
     <div class="sc-block">
+        <div class="sc-title">${t('How the character treats time')}</div>
+        ${segmented('logic', [['off', 'Only knows it'], ['normal', 'Takes it into account'], ['check', 'Checks before replying']])}
+        <small class="sc-hint" id="sc_logic_hint"></small>
+    </div>
+
+    <div class="sc-block">
+        <div class="sc-title">${t('Recent messages with their times')}</div>
+        ${segmented('history', [[0, 'None'], [3, '3'], [6, '6'], [12, '12']])}
+    </div>
+
+    <div class="sc-block">
+        <div class="sc-title">${t('Also tell the character')}</div>
+        ${toggle('showDate', 'Date and day of the week')}
+        ${toggle('showPartOfDay', 'Part of the day')}
+        ${toggle('showPause', 'Time since the previous message')}
+        ${toggle('quotes', 'Short quotes from the messages')}
+    </div>
+
+    <div class="sc-block">
         <label class="sc-field">${t('Location')}
             <input type="text" id="sc_loc" class="text_pole" list="sc_loc_list" placeholder="${t('e.g. Café, Saint Petersburg')}">
             <datalist id="sc_loc_list"></datalist>
@@ -557,11 +594,13 @@ function bodyHtml() {
     <details class="sc-advanced">
         <summary>${t('Advanced')}</summary>
         <label class="sc-field">${t('Message role')}
-            <select id="sc_role" class="text_pole" disabled>
+            <select id="sc_role" class="text_pole">
                 <option value="system">${t('System')}</option>
+                <option value="user">${t('User')}</option>
+                <option value="assistant">${t('Assistant')}</option>
             </select>
         </label>
-        <label class="sc-field">${t('Insert depth (0 = after the last message, 1 = before it)')}<input type="number" id="sc_depth" class="text_pole" min="2" max="3" step="1"></label>
+        <label class="sc-field">${t('Insert depth (0 = after the last message, 1 = before it)')}<input type="number" id="sc_depth" class="text_pole" min="0" max="50" step="1"></label>
         <label class="sc-field">${t('Time zone for real time (empty = this computer)')}<input type="text" id="sc_tz" class="text_pole" placeholder="Europe/Moscow"></label>
         <div class="sc-title">${t('What the bot receives (not shown in chat):')}</div>
         <pre id="sc_preview" class="sc-preview"></pre>
@@ -697,7 +736,7 @@ function bindEvents() {
 
     $('#sc_role').on('change', (e) => { getSettings().role = e.target.value; saveSettings(); });
     $('#sc_depth').on('change', (e) => {
-        const depth = Number(e.target.value) === 3 ? 3 : 2;
+        const depth = Math.min(50, Math.max(0, Math.floor(Number(e.target.value) || 0)));
         getSettings().depth = depth;
         e.target.value = depth;
         saveSettings();
